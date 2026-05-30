@@ -1,0 +1,667 @@
+import { useState, useMemo, useEffect } from "react";
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, PieChart, Pie, Cell } from "recharts";
+
+const C10 = ['#818cf8','#38bdf8','#34d399','#fbbf24','#fb7185','#a78bfa','#fb923c','#2dd4bf','#a3e635','#f472b6'];
+const AC_COL = {
+  'Large Cap US':'#818cf8','Large Cap World ex-US':'#38bdf8',
+  'Emerging Markets':'#fbbf24','Australian Equities':'#34d399',
+  'Fixed Income / Bonds':'#a78bfa','Commodities / Gold':'#fb923c',
+  'Sector / Thematic':'#fb7185','Cash & Other':'#94a3b8'
+};
+
+const aud = v => `$${Number(v).toLocaleString('en-AU',{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+const fmtP = v => `${v>=0?'+':''}${Number(v).toFixed(2)}%`;
+
+function xirr(cfs, dates) {
+  const t0=dates[0].getTime(), yr=365.25*86400000;
+  const ts=dates.map(d=>(d.getTime()-t0)/yr);
+  let r=0.1;
+  for(let i=0;i<300;i++){
+    let f=0,df=0;
+    cfs.forEach((c,j)=>{const v=c/Math.pow(1+r,ts[j]);f+=v;df-=ts[j]*v/(1+r);});
+    if(!isFinite(f)||Math.abs(df)<1e-15)break;
+    const nr=r-f/df;
+    if(Math.abs(nr-r)<1e-9){r=nr;break;}
+    r=nr; if(r<=-1)r=-0.9999;
+  }
+  return r;
+}
+
+async function yFetch(ticker, fromMs, toMs, manualPrices) {
+  const tickerPrices = (manualPrices || []).filter(p => p.ticker === ticker && p.price > 0 && p.date);
+  
+  if (tickerPrices.length > 0) {
+    const data = tickerPrices
+      .map(p => ({ms: new Date(p.date).getTime(), p: parseFloat(p.price)}))
+      .filter(x => x.p > 0 && x.ms >= fromMs && x.ms <= toMs)
+      .sort((a,b) => a.ms - b.ms);
+    if (data.length > 0) return data;
+  }
+  
+  const fromDate = new Date(fromMs).toISOString().split('T')[0];
+  const toDate = new Date(toMs).toISOString().split('T')[0];
+  
+  const prompt=`Fetch historical monthly adjusted close price data for ASX ticker ${ticker} from ${fromDate} to ${toDate}.
+
+Try these sources in order:
+1. Morningstar Australia: https://www.morningstar.com.au/Funds/FundPage/${ticker}
+2. Investing.com: https://au.investing.com/etfs/${ticker.toLowerCase()}-etf
+3. Yahoo Finance Australia: https://au.finance.yahoo.com/quote/${ticker}.AX/history
+
+Extract monthly prices. Return ONLY valid JSON — no markdown, no preamble:
+{"ticker":"${ticker}","prices":[{"date":"YYYY-MM-DD","price":123.45}]}
+
+If unable to find data, return {"ticker":"${ticker}","prices":[]}`;
+
+  const res=await fetch('https://api.anthropic.com/v1/messages',{
+    method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({model:'claude-sonnet-4-20250514',max_tokens:3000,tools:[{type:'web_search_20250305',name:'web_search'}],messages:[{role:'user',content:prompt}]})
+  });
+  if(!res.ok){const e=await res.json();throw new Error(e.error?.message||`API error ${res.status}`);}
+  
+  const data=await res.json();
+  const txt=data.content.filter(b=>b.type==='text').map(b=>b.text).join('');
+  const match=txt.match(/\{[\s\S]*\}/);
+  if(!match) throw new Error(`Could not parse data for ${ticker}`);
+  const parsed=JSON.parse(match[0]);
+  
+  if(!parsed.prices||parsed.prices.length===0) throw new Error(`No price data found for ${ticker}.AX — add manual prices above`);
+  return parsed.prices.map(p=>({ms:new Date(p.date).getTime(),p:parseFloat(p.price)})).filter(x=>x.p>0).sort((a,b)=>a.ms-b.ms);
+}
+
+export default function App() {
+  const [tab,setTab]=useState(0);
+  const [rows,setRows]=useState([]);
+  const [nid,setNid]=useState(7);
+  const [prices,setPrices]=useState([]);
+  const [pid,setPid]=useState(1);
+  const [priceTickerFilter,setPriceTickerFilter]=useState('');
+  const [btLoad,setBtLoad]=useState(false);
+  const [btErr,setBtErr]=useState(null);
+  const [bt,setBt]=useState(null);
+  const [hlLoad,setHlLoad]=useState(false);
+  const [hlErr,setHlErr]=useState(null);
+  const [hl,setHl]=useState(null);
+  const [hlMsg,setHlMsg]=useState('');
+  const [pasteOpen,setPasteOpen]=useState(false);
+  const [pasteText,setPasteText]=useState('');
+  const [pasteType,setPasteType]=useState(null);
+  const [pasteErr,setPasteErr]=useState('');
+
+  // Load data from localStorage on mount
+  useEffect(() => {
+    const savedRows = localStorage.getItem('portfolio_rows');
+    const savedPrices = localStorage.getItem('portfolio_prices');
+    const savedNid = localStorage.getItem('portfolio_nid');
+    const savedPid = localStorage.getItem('portfolio_pid');
+    
+    if (savedRows) setRows(JSON.parse(savedRows));
+    if (savedPrices) setPrices(JSON.parse(savedPrices));
+    if (savedNid) setNid(parseInt(savedNid));
+    if (savedPid) setPid(parseInt(savedPid));
+  }, []);
+
+  // Save rows to localStorage whenever they change
+  useEffect(() => {
+    localStorage.setItem('portfolio_rows', JSON.stringify(rows));
+    localStorage.setItem('portfolio_nid', nid.toString());
+  }, [rows, nid]);
+
+  // Save prices to localStorage whenever they change
+  useEffect(() => {
+    localStorage.setItem('portfolio_prices', JSON.stringify(prices));
+    localStorage.setItem('portfolio_pid', pid.toString());
+  }, [prices, pid]);
+
+  const tickers=useMemo(()=>[...new Set(rows.map(r=>r.ticker))].filter(Boolean),[rows]);
+
+  const pricesCoverage=useMemo(()=>{
+    const m={};
+    tickers.forEach(t=>{
+      const cnt=(prices||[]).filter(p=>p.ticker===t&&p.price>0).length;
+      m[t]=cnt>0?`${cnt} pts`:'Missing';
+    });
+    return m;
+  },[tickers,prices]);
+
+  const runBacktest=async()=>{
+    setBtLoad(true);setBtErr(null);setBt(null);
+    try {
+      const fromMs=Math.min(...rows.map(r=>new Date(r.date).getTime()));
+      const toMs=Date.now();
+      const sorted=[...rows].sort((a,b)=>new Date(a.date)-new Date(b.date));
+      const hist={};
+      for(const t of tickers) hist[t]=await yFetch(t,fromMs,toMs,prices);
+
+      const msSet=new Set();
+      Object.values(hist).forEach(h=>h.forEach(x=>msSet.add(x.ms)));
+      const months=[...msSet].sort((a,b)=>a-b);
+
+      const getPrice=(t,ms)=>{
+        const h=hist[t]; if(!h?.length)return null;
+        let p=null;
+        for(const x of h){if(x.ms<=ms)p=x.p;else break;}
+        return p;
+      };
+
+      const ts=months.map(ms=>{
+        let val=0,inv=0;
+        const bd={};
+        for(const t of tickers){
+          const units=sorted.filter(r=>r.ticker===t&&new Date(r.date).getTime()<=ms).reduce((s,r)=>s+r.units,0);
+          const p=getPrice(t,ms);
+          if(units>0&&p){val+=units*p;bd[t]=(bd[t]||0)+units*p;}
+        }
+        inv=sorted.filter(r=>new Date(r.date).getTime()<=ms).reduce((s,r)=>s+r.total,0);
+        return{ms,date:new Date(ms).toISOString().slice(0,7),value:val,invested:inv,...bd};
+      }).filter(x=>x.value>0);
+
+      if(!ts.length)throw new Error('No price data returned. Check manual prices or try again.');
+
+      const totInv=rows.reduce((s,r)=>s+r.total,0);
+      const curVal=ts[ts.length-1].value;
+      const gain=curVal-totInv;
+      const totRet=(gain/totInv)*100;
+
+      const xCfs=sorted.map(r=>-r.total);
+      const xDates=sorted.map(r=>new Date(r.date));
+      xCfs.push(curVal);xDates.push(new Date());
+      const cagr=xirr(xCfs,xDates)*100;
+
+      const mRets=[];
+      for(let i=1;i<ts.length;i++) if(ts[i-1].value>0) mRets.push(ts[i].value/ts[i-1].value-1);
+      const mean=mRets.reduce((s,r)=>s+r,0)/mRets.length;
+      const vol=Math.sqrt(mRets.reduce((s,r)=>s+(r-mean)**2,0)/mRets.length*12)*100;
+
+      let peak=-Infinity,dd=0;
+      ts.forEach(x=>{if(x.value>peak)peak=x.value;const d=(peak-x.value)/peak;if(d>dd)dd=d;});
+      const sharpe=(cagr/100-0.0435)/(vol/100);
+
+      const byYr={};
+      ts.forEach(x=>{
+        const y=x.date.slice(0,4);
+        if(!byYr[y])byYr[y]={start:x.value,cfs:[],dates:[]};
+        byYr[y].end=x.value;
+      });
+      
+      // Calculate annual returns using XIRR logic (accounts for DCA)
+      const annRets=Object.entries(byYr).map(([yr,d])=>{
+        if(!d.start || !d.end) return {year:yr,ret:0};
+        
+        const cfs=[-d.start];
+        const dates=[new Date(yr+'-01-01')];
+        
+        const yearCfs=sorted.filter(r=>r.date.slice(0,4)===yr);
+        yearCfs.forEach(cf=>{
+          cfs.push(-cf.total);
+          dates.push(new Date(cf.date));
+        });
+        
+        cfs.push(d.end);
+        dates.push(new Date(yr+'-12-31'));
+        
+        const ret=xirr(cfs,dates)*100;
+        return {year:yr,ret:isFinite(ret)?ret:0};
+      });
+
+      const alloc=tickers.map(t=>{
+        const units=sorted.filter(r=>r.ticker===t).reduce((s,r)=>s+r.units,0);
+        const p=getPrice(t,toMs);
+        return{ticker:t,value:units*(p||0),pct:0};
+      });
+      const totA=alloc.reduce((s,a)=>s+a.value,0);
+      alloc.forEach(a=>a.pct=totA>0?(a.value/totA)*100:0);
+
+      setBt({ts,m:{totInv,curVal,gain,totRet,cagr,vol,dd:dd*100,sharpe},annRets,alloc});
+    } catch(e){setBtErr(e.message);}
+    finally{setBtLoad(false);}
+  };
+
+  const fetchHoldings=async()=>{
+    setHlLoad(true);setHlErr(null);setHl(null);
+    setHlMsg('Searching official fund manager websites...');
+    try {
+      const weights={};
+      if(bt){bt.alloc.forEach(a=>{weights[a.ticker]=a.pct/100;});}
+      else{
+        const totInv=rows.reduce((s,r)=>s+r.total,0);
+        tickers.forEach(t=>{weights[t]=rows.filter(r=>r.ticker===t).reduce((s,r)=>s+r.total,0)/totInv;});
+      }
+      const wStr=tickers.map(t=>`${t}:${((weights[t]||0)*100).toFixed(1)}%`).join(', ');
+
+      const prompt=`You are a financial data analyst. Use web search to fetch current holdings data for these ASX-listed ETFs from their official fund manager websites: ${tickers.join(', ')}.
+
+Official sources:
+- Vanguard ETFs (VDGR, VDBA, VGS, VAS, VGE): https://www.vanguard.com.au/personal/invest-with-us/etf
+- Betashares ETFs (BGBL, NDQ, GLIN, FUEL, A200, GGUS): https://www.betashares.com.au
+- BlackRock iShares ETFs (IWLD, IOO, IVV): https://www.blackrock.com/au
+
+For each ETF, retrieve:
+1. Top 10 holdings by company (name, weight%)
+2. Country allocation (country name, %)
+3. Sector/industry allocation (sector name, %)
+4. Asset class breakdown — map to: "Large Cap US", "Large Cap World ex-US", "Emerging Markets", "Australian Equities", "Fixed Income / Bonds", "Commodities / Gold", "Sector / Thematic", "Cash & Other"
+5. Data as-of date (YYYY-MM) and URL used
+
+Portfolio weights: ${wStr}
+
+Return ONLY valid JSON — no markdown, no backticks, no preamble:
+{"asOfNote":"Data sourced from official fund manager pages","etfs":{"TICKER":{"name":"Full Name","asOfDate":"YYYY-MM","source":"https://...","topHoldings":[{"name":"Apple","weight":5.2}],"countries":[{"name":"United States","weight":60.0}],"sectors":[{"name":"Technology","weight":30.0}],"assetClasses":[{"name":"Large Cap US","weight":60.0}]}}}`;
+
+      const res=await fetch('https://api.anthropic.com/v1/messages',{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:'claude-sonnet-4-20250514',max_tokens:4000,tools:[{type:'web_search_20250305',name:'web_search'}],messages:[{role:'user',content:prompt}]})
+      });
+      if(!res.ok){const e=await res.json();throw new Error(e.error?.message||`API error ${res.status}`);}
+
+      setHlMsg('Processing holdings data...');
+      const data=await res.json();
+      const txt=data.content.filter(b=>b.type==='text').map(b=>b.text).join('');
+      const match=txt.match(/\{[\s\S]*\}/);
+      if(!match)throw new Error('Could not parse JSON from response');
+      try {
+        const parsed=JSON.parse(match[0]);
+        if(!parsed.etfs || Object.keys(parsed.etfs).length === 0) {
+          throw new Error('No ETF data returned - try again in a moment');
+        }
+
+      const etfs=parsed.etfs;
+      const avail=Object.keys(etfs).filter(t=>weights[t]!=null);
+      const totW=avail.reduce((s,t)=>s+(weights[t]||0),0);
+      const nw={};avail.forEach(t=>nw[t]=(weights[t]||0)/totW);
+
+      const agg=field=>{
+        const m={};
+        avail.forEach(t=>{
+          (etfs[t][field]||[]).forEach(x=>{
+            m[x.name]=(m[x.name]||0)+(x.weight||0)*nw[t]/100;
+          });
+        });
+        return Object.entries(m).map(([name,v])=>({name,pct:v*100})).sort((a,b)=>b.pct-a.pct);
+      };
+
+      setHl({raw:parsed,agg:{assetClasses:agg('assetClasses'),topHoldings:agg('topHoldings').slice(0,10),countries:agg('countries').slice(0,12),sectors:agg('sectors').slice(0,10)},weights});
+      setHlMsg('');
+      } catch(e) {
+        throw new Error(`JSON parsing error: ${e.message}. The API response may be malformed. Try again.`);
+      }
+    }catch(e){setHlErr(e.message);setHlMsg('');}
+    finally{setHlLoad(false);}
+  };
+
+  const upd=(id,f,v)=>setRows(rs=>rs.map(r=>r.id===id?{...r,[f]:f==='ticker'?v.toUpperCase():f==='drp'?v:parseFloat(v)||0}:r));
+  const addRow=()=>{setRows(rs=>[...rs,{id:nid,date:new Date().toISOString().slice(0,10),ticker:'',units:0,price:0,brok:0,total:0,drp:false}]);setNid(n=>n+1);};
+  const del=(id)=>setRows(rs=>rs.filter(r=>r.id!==id));
+  const updPrice=(id,f,v)=>setPrices(ps=>ps.map(p=>p.id===id?{...p,[f]:f==='ticker'?v.toUpperCase():parseFloat(v)||0}:p));
+  const addPrice=()=>{setPrices(ps=>[...ps,{id:pid,ticker:priceTickerFilter,date:'',price:0}]);setPid(n=>n+1);};
+  const delPrice=(id)=>setPrices(ps=>ps.filter(p=>p.id!==id));
+  
+  const handlePaste=()=>{
+    setPasteErr('');
+    try{
+      if(!pasteText.trim()){setPasteErr('No data to paste');return;}
+      const lines=pasteText.trim().split('\n').filter(l=>l.trim());
+      if(lines.length===0){setPasteErr('No data found');return;}
+      const rows=lines.map(l=>l.split(/[\t,]/).map(c=>c.trim())).filter(r=>r.length>=2);
+      if(rows.length===0){setPasteErr('Could not parse table');return;}
+      const firstRow=rows[0];
+      const hasHeader=['date','price','ticker','units','brokerage','total','drp'].some(h=>firstRow.some(c=>c.toLowerCase().includes(h)));
+      const dataRows=hasHeader?rows.slice(1):rows;
+      if(dataRows.length===0){setPasteErr('No data rows found');return;}
+
+      if(pasteType==='purchases'){
+        const newRows=[];
+        let errors=[];
+        dataRows.forEach((row,idx)=>{
+          try{
+            const dateStr=(row[0]||'').trim();
+            const ticker=(row[1]||'').toUpperCase().trim();
+            const units=parseFloat(row[2]);
+            const price=parseFloat(row[3]);
+            const brok=parseFloat(row[4])||0;
+            const total=parseFloat(row[5])||(units*price+brok);
+            const drpStr=(row[6]||'').toLowerCase();
+            const drp=drpStr.includes('yes')||drpStr.includes('true')||drpStr.includes('drp')||drpStr.includes('y');
+            if(!dateStr||!ticker||isNaN(units)||isNaN(price)){errors.push(`Row ${idx+2}: missing/invalid data`);return;}
+            const dateObj=new Date(dateStr);
+            if(isNaN(dateObj.getTime())){errors.push(`Row ${idx+2}: invalid date`);return;}
+            const formattedDate=dateObj.toISOString().split('T')[0];
+            newRows.push({id:nid+newRows.length,date:formattedDate,ticker,units,price,brok,total,drp});
+          }catch(e){errors.push(`Row ${idx+2}: ${e.message}`);}
+        });
+        if(newRows.length===0){setPasteErr(`No valid rows parsed. ${errors.slice(0,3).join('; ')}`);return;}
+        setRows(r=>[...r,...newRows]);
+        setNid(n=>n+newRows.length);
+      }else if(pasteType==='prices'){
+        const newPrices=[];
+        let errors=[];
+        dataRows.forEach((row,idx)=>{
+          try{
+            const dateStr=(row[0]||'').trim();
+            const priceStr=(row[1]||'').trim();
+            if(!dateStr||!priceStr){errors.push(`Row ${idx+2}: missing date or price`);return;}
+            const price=parseFloat(priceStr);
+            if(isNaN(price)){errors.push(`Row ${idx+2}: invalid price`);return;}
+            const dateObj=new Date(dateStr);
+            if(isNaN(dateObj.getTime())){errors.push(`Row ${idx+2}: invalid date`);return;}
+            const formattedDate=dateObj.toISOString().split('T')[0];
+            newPrices.push({id:pid+newPrices.length,ticker:priceTickerFilter,date:formattedDate,price});
+          }catch(e){errors.push(`Row ${idx+2}: ${e.message}`);}
+        });
+        if(newPrices.length===0){setPasteErr(`No valid rows parsed. ${errors.slice(0,3).join('; ')}`);return;}
+        setPrices(p=>[...p,...newPrices]);
+        setPid(n=>n+newPrices.length);
+      }
+      setPasteText('');setPasteOpen(false);setPasteType(null);
+    }catch(e){setPasteErr(`Error: ${e.message}`);}
+  };
+
+  const m=bt?.m;
+
+  return (
+    <div style={{fontFamily:'Inter,system-ui,sans-serif',background:'#0f172a',color:'#e2e8f0',minHeight:'100vh',padding:'1.25rem',maxWidth:'1200px',margin:'0 auto',boxSizing:'border-box'}}>
+      <div style={{marginBottom:'1.25rem'}}>
+        <h1 style={{fontSize:'1.375rem',fontWeight:700,color:'#f8fafc',margin:0}}>ASX ETF Portfolio Analyser</h1>
+        <p style={{color:'#475569',margin:'0.2rem 0 0',fontSize:'0.78rem'}}>Backtest returns · Aggregate holdings · Asset class exposure</p>
+      </div>
+
+      <div style={{display:'flex',gap:'0.5rem',marginBottom:'1.25rem'}}>
+        {['📈 Performance Backtest','🗺️ Holdings Breakdown'].map((l,i)=>(
+          <button key={i} onClick={()=>setTab(i)} style={{padding:'0.5rem 1.125rem',borderRadius:'0.5rem',border:'none',cursor:'pointer',fontSize:'0.85rem',fontWeight:600,background:tab===i?'#4f46e5':'#1e293b',color:tab===i?'#fff':'#64748b',transition:'background 0.15s'}}>
+            {l}
+          </button>
+        ))}
+      </div>
+
+      {tab===0 && <>
+        <div style={{background:'#0a1929',border:'1px solid #1e3a5f',borderRadius:'0.5rem',padding:'0.625rem 0.875rem',marginBottom:'1rem',fontSize:'0.78rem',color:'#93c5fd'}}>
+          💾 Data is saved automatically. Add new transactions below, then run backtest.
+        </div>
+
+        <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem',marginBottom:'1rem',overflowX:'auto'}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'0.75rem'}}>
+            <h2 style={{margin:0,fontSize:'0.875rem',fontWeight:600,color:'#f1f5f9'}}>Purchase History ({rows.length} transactions)</h2>
+            <div style={{display:'flex',gap:'0.5rem'}}>
+              <button onClick={()=>{setPasteType('purchases');setPasteOpen(true);}} style={{padding:'0.3rem 0.7rem',background:'#334155',color:'#94a3b8',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.78rem'}}>📋 Paste</button>
+              <button onClick={addRow} style={{padding:'0.3rem 0.7rem',background:'#334155',color:'#94a3b8',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.78rem'}}>+ Add</button>
+              <button onClick={()=>setRows([])} style={{padding:'0.3rem 0.7rem',background:'#7f1d1d',color:'#fca5a5',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.78rem'}}>Clear All</button>
+            </div>
+          </div>
+          <table style={{width:'100%',borderCollapse:'collapse',fontSize:'0.78rem',minWidth:'580px'}}>
+            <thead><tr style={{color:'#475569'}}>
+              {['Date','Ticker','Units','Unit Price','Brokerage','Total ($)','DRP',''].map(h=>(
+                <th key={h} style={{textAlign:'left',padding:'0.3rem 0.4rem',borderBottom:'1px solid #334155',whiteSpace:'nowrap'}}>{h}</th>
+              ))}
+            </tr></thead>
+            <tbody>
+              {[...rows].sort((a,b)=>new Date(a.date)-new Date(b.date)).map(row=>(
+                <tr key={row.id} style={{borderBottom:'1px solid #1a2535'}}>
+                  {[{f:'date',t:'date',w:'108px'},{f:'ticker',t:'text',w:'62px'},{f:'units',t:'number',w:'70px'},{f:'price',t:'number',w:'78px'},{f:'brok',t:'number',w:'78px'},{f:'total',t:'number',w:'90px'}].map(({f,t,w})=>(
+                    <td key={f} style={{padding:'0.2rem 0.4rem'}}>
+                      <input type={t} value={row[f]} onChange={e=>upd(row.id,f,e.target.value)}
+                        style={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.25rem',color:'#e2e8f0',width:w,fontSize:'0.78rem',padding:'0.2rem 0.35rem',outline:'none',boxSizing:'border-box'}}
+                      />
+                    </td>
+                  ))}
+                  <td style={{padding:'0.2rem 0.4rem',textAlign:'center'}}>
+                    <input type="checkbox" checked={row.drp} onChange={e=>upd(row.id,'drp',e.target.checked)} style={{accentColor:'#6366f1'}}/>
+                  </td>
+                  <td style={{padding:'0.2rem 0.4rem'}}>
+                    <button onClick={()=>del(row.id)} style={{background:'none',border:'none',color:'#ef4444',cursor:'pointer',fontSize:'1.1rem',lineHeight:1,padding:0}}>×</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div style={{marginTop:'0.75rem',borderTop:'1px solid #334155',paddingTop:'0.5rem',display:'flex',justifyContent:'space-between',flexWrap:'wrap',gap:'0.25rem',fontSize:'0.78rem',color:'#475569'}}>
+            <span>Total cost basis: <strong style={{color:'#e2e8f0'}}>{aud(rows.reduce((s,r)=>s+r.total,0))}</strong></span>
+            <span>ETFs: <span style={{color:'#94a3b8'}}>{tickers.join(', ') || 'None yet'}</span></span>
+          </div>
+        </div>
+
+        <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem',marginBottom:'1rem',overflowX:'auto'}}>
+          <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'0.75rem'}}>
+            <div style={{display:'flex',alignItems:'center',gap:'0.5rem'}}>
+              <h2 style={{margin:0,fontSize:'0.875rem',fontWeight:600,color:'#f1f5f9'}}>Manual Price Data</h2>
+              <input type="text" value={priceTickerFilter} onChange={e=>setPriceTickerFilter(e.target.value.toUpperCase())}
+                style={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.375rem',color:'#e2e8f0',width:'80px',fontSize:'0.78rem',padding:'0.3rem 0.5rem',outline:'none',boxSizing:'border-box'}}
+                placeholder="VDGR"
+              />
+            </div>
+            <div style={{display:'flex',gap:'0.5rem'}}>
+              <button onClick={()=>{setPasteType('prices');setPasteOpen(true);}} style={{padding:'0.3rem 0.7rem',background:'#334155',color:'#94a3b8',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.78rem'}}>📋 Paste</button>
+              <button onClick={addPrice} disabled={!priceTickerFilter} style={{padding:'0.3rem 0.7rem',background:priceTickerFilter?'#334155':'#1a2535',color:priceTickerFilter?'#94a3b8':'#475569',border:'none',borderRadius:'0.375rem',cursor:priceTickerFilter?'pointer':'not-allowed',fontSize:'0.78rem'}}>+ Add</button>
+            </div>
+          </div>
+          <table style={{width:'100%',borderCollapse:'collapse',fontSize:'0.78rem',minWidth:'300px'}}>
+            <thead><tr style={{color:'#475569'}}>
+              {['Date (YYYY-MM-DD)','Close Price ($)',''].map(h=>(
+                <th key={h} style={{textAlign:'left',padding:'0.3rem 0.4rem',borderBottom:'1px solid #334155',whiteSpace:'nowrap'}}>{h}</th>
+              ))}
+            </tr></thead>
+            <tbody>
+              {prices.filter(p=>p.ticker===priceTickerFilter).map(row=>(
+                <tr key={row.id} style={{borderBottom:'1px solid #1a2535'}}>
+                  <td style={{padding:'0.2rem 0.4rem'}}>
+                    <input type="date" value={row.date} onChange={e=>updPrice(row.id,'date',e.target.value)}
+                      style={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.25rem',color:'#e2e8f0',width:'150px',fontSize:'0.78rem',padding:'0.2rem 0.35rem',outline:'none',boxSizing:'border-box'}}
+                    />
+                  </td>
+                  <td style={{padding:'0.2rem 0.4rem'}}>
+                    <input type="number" step="0.01" value={row.price} onChange={e=>updPrice(row.id,'price',e.target.value)}
+                      style={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.25rem',color:'#e2e8f0',width:'120px',fontSize:'0.78rem',padding:'0.2rem 0.35rem',outline:'none',boxSizing:'border-box'}}
+                    />
+                  </td>
+                  <td style={{padding:'0.2rem 0.4rem'}}>
+                    <button onClick={()=>delPrice(row.id)} style={{background:'none',border:'none',color:'#ef4444',cursor:'pointer',fontSize:'1.1rem',lineHeight:1,padding:0}}>×</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div style={{marginTop:'0.75rem',borderTop:'1px solid #334155',paddingTop:'0.5rem',fontSize:'0.78rem',color:'#475569'}}>
+            {priceTickerFilter?`${priceTickerFilter}: ${prices.filter(p=>p.ticker===priceTickerFilter&&p.price>0).length} price points`:'Select ticker above to add prices'}
+          </div>
+        </div>
+
+        <button onClick={runBacktest} disabled={btLoad||rows.length===0} style={{width:'100%',padding:'0.7rem',background:btLoad||rows.length===0?'#3730a3':'#4f46e5',color:'#fff',border:'none',borderRadius:'0.5rem',fontSize:'0.875rem',fontWeight:600,cursor:btLoad||rows.length===0?'not-allowed':'pointer',marginBottom:'1.25rem'}}>
+          {btLoad?'⏳ Fetching price data...':'▶ Run Backtest'}
+        </button>
+
+        {btErr && <div style={{background:'#1c0a0a',border:'1px solid #7f1d1d',borderRadius:'0.5rem',padding:'0.75rem',color:'#fca5a5',marginBottom:'1rem',fontSize:'0.82rem'}}>⚠️ {btErr}</div>}
+
+        {bt && <>
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(145px,1fr))',gap:'0.6rem',marginBottom:'1.25rem'}}>
+            {[
+              {l:'Current Value',v:aud(m.curVal),c:'#34d399'},
+              {l:'Total Invested',v:aud(m.totInv),c:'#94a3b8'},
+              {l:'Unrealised Gain',v:(m.gain>=0?'+':'')+aud(m.gain),c:m.gain>=0?'#34d399':'#ef4444'},
+              {l:'Total Return',v:fmtP(m.totRet),c:m.totRet>=0?'#34d399':'#ef4444'},
+              {l:'CAGR (XIRR)',v:fmtP(m.cagr),c:'#818cf8',sub:'cashflow-weighted'},
+              {l:'Ann. Volatility',v:`${m.vol.toFixed(1)}%`,c:'#fbbf24',sub:'monthly × √12'},
+              {l:'Max Drawdown',v:`-${m.dd.toFixed(1)}%`,c:'#f87171'},
+              {l:'Sharpe Ratio',v:m.sharpe.toFixed(2),c:m.sharpe>=1?'#34d399':m.sharpe>=0.5?'#fbbf24':'#94a3b8',sub:'rf = 4.35%'},
+            ].map(({l,v,c,sub})=>(
+              <div key={l} style={{background:'#1e293b',borderRadius:'0.625rem',padding:'0.75rem'}}>
+                <div style={{color:'#475569',fontSize:'0.7rem',marginBottom:'0.2rem'}}>{l}</div>
+                <div style={{color:c,fontSize:'1.2rem',fontWeight:700,lineHeight:1.2}}>{v}</div>
+                {sub&&<div style={{color:'#334155',fontSize:'0.65rem',marginTop:'0.2rem'}}>{sub}</div>}
+              </div>
+            ))}
+          </div>
+
+          <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem',marginBottom:'1rem'}}>
+            <h3 style={{margin:'0 0 0.75rem',fontSize:'0.85rem',color:'#f1f5f9'}}>Portfolio Value vs Cost Basis</h3>
+            <ResponsiveContainer width="100%" height={260}>
+              <LineChart data={bt.ts} margin={{top:5,right:15,bottom:5,left:5}}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1e3a5f" opacity={0.4}/>
+                <XAxis dataKey="date" stroke="#334155" tick={{fontSize:10,fill:'#475569'}}/>
+                <YAxis stroke="#334155" tick={{fontSize:10,fill:'#475569'}} tickFormatter={v=>`$${(v/1000).toFixed(0)}k`} width={45}/>
+                <Tooltip formatter={(v,n)=>[aud(v),n==='value'?'Portfolio Value':'Cost Basis']} contentStyle={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.5rem',fontSize:'0.8rem'}} labelStyle={{color:'#94a3b8'}}/>
+                <Legend wrapperStyle={{fontSize:'0.78rem'}}/>
+                <Line type="monotone" dataKey="value" stroke="#818cf8" strokeWidth={2} dot={false} name="Portfolio Value"/>
+                <Line type="monotone" dataKey="invested" stroke="#475569" strokeWidth={1.5} dot={false} name="Cost Basis" strokeDasharray="5 3"/>
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+
+          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'1rem'}}>
+            <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem'}}>
+              <h3 style={{margin:'0 0 0.75rem',fontSize:'0.85rem',color:'#f1f5f9'}}>Annual Returns<span style={{color:'#334155',fontSize:'0.68rem',fontWeight:400,marginLeft:'0.4rem'}}>portfolio-weighted</span></h3>
+              <ResponsiveContainer width="100%" height={220}>
+                <BarChart data={bt.annRets} margin={{top:5,right:10,bottom:5,left:5}}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1e3a5f" opacity={0.4}/>
+                  <XAxis dataKey="year" stroke="#334155" tick={{fontSize:10,fill:'#475569'}}/>
+                  <YAxis stroke="#334155" tick={{fontSize:10,fill:'#475569'}} tickFormatter={v=>`${v.toFixed(0)}%`} width={35}/>
+                  <Tooltip formatter={v=>[`${v.toFixed(2)}%`,'Return']} contentStyle={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.5rem',fontSize:'0.8rem'}}/>
+                  <Bar dataKey="ret" radius={[3,3,0,0]}>
+                    {bt.annRets.map((e,i)=><Cell key={i} fill={e.ret>=0?'#818cf8':'#ef4444'}/>)}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem'}}>
+              <h3 style={{margin:'0 0 0.75rem',fontSize:'0.85rem',color:'#f1f5f9'}}>Market Value Allocation</h3>
+              <ResponsiveContainer width="100%" height={220}>
+                <PieChart>
+                  <Pie data={bt.alloc} dataKey="value" nameKey="ticker" cx="50%" cy="50%" outerRadius={75} innerRadius={35}
+                    label={({ticker,pct})=>`${ticker} ${Number(pct).toFixed(0)}%`} labelLine={{stroke:'#334155'}}>
+                    {bt.alloc.map((_,i)=><Cell key={i} fill={C10[i%C10.length]}/>)}
+                  </Pie>
+                  <Tooltip formatter={v=>[aud(v),'Value']} contentStyle={{background:'#0f172a',border:'1px solid #334155',borderRadius:'0.5rem',fontSize:'0.8rem'}}/>
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </>}
+      </>}
+
+      {tab===1 && <>
+        {!bt && <div style={{background:'#0f2a1a',border:'1px solid #166534',borderRadius:'0.5rem',padding:'0.75rem',marginBottom:'1rem',fontSize:'0.8rem',color:'#86efac'}}>
+          💡 Run the backtest first to weight holdings by current market value.
+        </div>}
+        {bt && <div style={{background:'#0a1929',border:'1px solid #1e3a5f',borderRadius:'0.5rem',padding:'0.625rem 0.875rem',marginBottom:'1rem',fontSize:'0.78rem',color:'#93c5fd'}}>
+          Weights: {bt.alloc.map(a=>`${a.ticker} ${a.pct.toFixed(1)}%`).join(' · ')}
+        </div>}
+
+        <button onClick={fetchHoldings} disabled={hlLoad} style={{width:'100%',padding:'0.7rem',background:hlLoad?'#3730a3':'#4f46e5',color:'#fff',border:'none',borderRadius:'0.5rem',fontSize:'0.875rem',fontWeight:600,cursor:hlLoad?'not-allowed':'pointer',marginBottom:'1.25rem'}}>
+          {hlLoad?`⏳ ${hlMsg}`:'🔍 Fetch Holdings from Official Sources'}
+        </button>
+
+        {hlErr && <div style={{background:'#1c0a0a',border:'1px solid #7f1d1d',borderRadius:'0.5rem',padding:'0.75rem',color:'#fca5a5',marginBottom:'1rem',fontSize:'0.82rem'}}>⚠️ {hlErr}</div>}
+
+        {hl && <>
+          <div style={{background:'#0a1929',border:'1px solid #1e40af',borderRadius:'0.5rem',padding:'0.625rem 0.875rem',marginBottom:'1.25rem',fontSize:'0.78rem',color:'#93c5fd'}}>
+            📅 {hl.raw.asOfNote}
+          </div>
+
+          <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1rem',marginBottom:'1rem'}}>
+            <h3 style={{margin:'0 0 1rem',fontSize:'0.9rem',color:'#f1f5f9'}}>Asset Class Exposure — Blended Portfolio</h3>
+            {hl.agg.assetClasses.map((ac,i)=>(
+              <div key={i} style={{marginBottom:'0.8rem'}}>
+                <div style={{display:'flex',justifyContent:'space-between',marginBottom:'0.3rem',fontSize:'0.82rem'}}>
+                  <span style={{color:'#e2e8f0',display:'flex',alignItems:'center',gap:'0.5rem'}}>
+                    <span style={{width:'9px',height:'9px',borderRadius:'50%',background:AC_COL[ac.name]||'#94a3b8',display:'inline-block',flexShrink:0}}/>
+                    {ac.name}
+                  </span>
+                  <span style={{color:AC_COL[ac.name]||'#94a3b8',fontWeight:700,marginLeft:'1rem'}}>{ac.pct.toFixed(1)}%</span>
+                </div>
+                <div style={{height:'10px',background:'#0f172a',borderRadius:'5px',overflow:'hidden'}}>
+                  <div style={{height:'100%',width:`${Math.min(ac.pct,100)}%`,background:AC_COL[ac.name]||'#818cf8',borderRadius:'5px'}}/>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(220px,1fr))',gap:'1rem',marginBottom:'1rem'}}>
+            <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'0.875rem'}}>
+              <h3 style={{margin:'0 0 0.75rem',fontSize:'0.82rem',color:'#f1f5f9'}}>Top 10 Holdings</h3>
+              {hl.agg.topHoldings.map((h,i)=>(
+                <div key={i} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'0.3rem 0',borderBottom:'1px solid #1e3a5f',fontSize:'0.75rem'}}>
+                  <span style={{color:'#cbd5e1',display:'flex',gap:'0.35rem',alignItems:'center',overflow:'hidden'}}>
+                    <span style={{color:'#334155',minWidth:'16px',fontSize:'0.7rem',flexShrink:0}}>{i+1}.</span>
+                    <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{h.name}</span>
+                  </span>
+                  <span style={{color:C10[i%C10.length],fontWeight:700,marginLeft:'0.5rem',flexShrink:0}}>{h.pct.toFixed(2)}%</span>
+                </div>
+              ))}
+            </div>
+
+            <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'0.875rem'}}>
+              <h3 style={{margin:'0 0 0.75rem',fontSize:'0.82rem',color:'#f1f5f9'}}>Country Exposure</h3>
+              {hl.agg.countries.map((c,i)=>(
+                <div key={i} style={{marginBottom:'0.5rem'}}>
+                  <div style={{display:'flex',justifyContent:'space-between',fontSize:'0.75rem',marginBottom:'0.2rem'}}>
+                    <span style={{color:'#cbd5e1',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',maxWidth:'130px'}}>{c.name}</span>
+                    <span style={{color:'#94a3b8',marginLeft:'0.5rem',flexShrink:0}}>{c.pct.toFixed(1)}%</span>
+                  </div>
+                  <div style={{height:'5px',background:'#0f172a',borderRadius:'3px'}}>
+                    <div style={{height:'100%',width:`${Math.min(c.pct,100)}%`,background:C10[i%C10.length],borderRadius:'3px'}}/>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'0.875rem'}}>
+              <h3 style={{margin:'0 0 0.75rem',fontSize:'0.82rem',color:'#f1f5f9'}}>Sector Breakdown</h3>
+              {hl.agg.sectors.map((s,i)=>(
+                <div key={i} style={{marginBottom:'0.5rem'}}>
+                  <div style={{display:'flex',justifyContent:'space-between',fontSize:'0.75rem',marginBottom:'0.2rem'}}>
+                    <span style={{color:'#cbd5e1',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',maxWidth:'130px'}}>{s.name}</span>
+                    <span style={{color:'#94a3b8',marginLeft:'0.5rem',flexShrink:0}}>{s.pct.toFixed(1)}%</span>
+                  </div>
+                  <div style={{height:'5px',background:'#0f172a',borderRadius:'3px'}}>
+                    <div style={{height:'100%',width:`${Math.min(s.pct,100)}%`,background:C10[i%C10.length],borderRadius:'3px'}}/>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'0.875rem'}}>
+            <h3 style={{margin:'0 0 0.75rem',fontSize:'0.82rem',color:'#f1f5f9'}}>Data Sources</h3>
+            <table style={{width:'100%',borderCollapse:'collapse',fontSize:'0.75rem'}}>
+              <thead><tr style={{color:'#475569'}}>
+                {['ETF','Name','Weight','As Of','Source'].map(h=><th key={h} style={{textAlign:'left',padding:'0.25rem 0.5rem',borderBottom:'1px solid #334155',whiteSpace:'nowrap'}}>{h}</th>)}
+              </tr></thead>
+              <tbody>
+                {Object.entries(hl.raw.etfs).map(([t,e])=>(
+                  <tr key={t} style={{borderTop:'1px solid #1e3a5f'}}>
+                    <td style={{padding:'0.3rem 0.5rem',color:'#818cf8',fontWeight:700}}>{t}</td>
+                    <td style={{padding:'0.3rem 0.5rem',color:'#94a3b8'}}>{e.name}</td>
+                    <td style={{padding:'0.3rem 0.5rem',color:'#94a3b8'}}>{((hl.weights[t]||0)*100).toFixed(1)}%</td>
+                    <td style={{padding:'0.3rem 0.5rem',color:'#94a3b8',whiteSpace:'nowrap'}}>{e.asOfDate}</td>
+                    <td style={{padding:'0.3rem 0.5rem',maxWidth:'200px',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>
+                      <a href={e.source} target="_blank" rel="noreferrer" style={{color:'#38bdf8',textDecoration:'none'}}>{e.source}</a>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>}
+      </>}
+
+      {pasteOpen && (
+        <div style={{position:'fixed',top:0,left:0,right:0,bottom:0,background:'rgba(0,0,0,0.6)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:1000}}>
+          <div style={{background:'#1e293b',borderRadius:'0.75rem',padding:'1.5rem',maxWidth:'500px',width:'90%',border:'1px solid #334155'}}>
+            <h3 style={{margin:'0 0 1rem',fontSize:'0.9rem',color:'#f1f5f9'}}>Paste {pasteType==='prices'?'Price':'Purchase'} Data</h3>
+            <p style={{fontSize:'0.78rem',color:'#cbd5e1',margin:'0 0 0.75rem'}}>
+              Format: {pasteType==='prices'?'Date | Close Price':'Date | Ticker | Units | Price | Brokerage | Total | DRP'} (tab or comma separated)
+            </p>
+            <textarea value={pasteText} onChange={e=>{setPasteText(e.target.value);setPasteErr('');}}
+              style={{width:'100%',height:'200px',background:'#0f172a',border:'1px solid #334155',borderRadius:'0.5rem',color:'#e2e8f0',padding:'0.75rem',fontSize:'0.78rem',fontFamily:'monospace',boxSizing:'border-box',outline:'none'}}
+              placeholder={pasteType==='prices'?'2020-07-24\t53.36\n2020-08-31\t54.50':'2020-07-24\tVDGR\t110\t53.36\t19.95\t5889.55\tNo'}
+            />
+            {pasteErr && <div style={{background:'#1c0a0a',border:'1px solid #7f1d1d',borderRadius:'0.375rem',padding:'0.5rem 0.75rem',marginTop:'0.75rem',color:'#fca5a5',fontSize:'0.75rem'}}>{pasteErr}</div>}
+            <div style={{display:'flex',gap:'0.5rem',marginTop:'1rem',justifyContent:'flex-end'}}>
+              <button onClick={()=>{setPasteOpen(false);setPasteText('');setPasteType(null);setPasteErr('');}} style={{padding:'0.5rem 1rem',background:'#334155',color:'#94a3b8',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.8rem'}}>Cancel</button>
+              <button onClick={handlePaste} style={{padding:'0.5rem 1rem',background:'#4f46e5',color:'#fff',border:'none',borderRadius:'0.375rem',cursor:'pointer',fontSize:'0.8rem',fontWeight:600}}>Import</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
